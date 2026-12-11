@@ -7,9 +7,10 @@ from sklearn.preprocessing import label_binarize
 
 
 class MetricsCalculator:
-    def __init__(self, labels, text_widget=None):
-        self.labels = labels
+    def __init__(self, labels, text_widget=None, high_risk_label=None):
+        self.labels = sorted(labels)
         self.text = text_widget  # Tkinter Text widget handle
+        self.high_risk_label = high_risk_label
 
         self.precision = []
         self.recall = []
@@ -53,13 +54,30 @@ class MetricsCalculator:
             self.text.insert('end', f"{algorithm} Recall    : {r:.4f}\n")
             self.text.insert('end', f"{algorithm} FScore    : {f:.4f}\n\n")
 
-        # Confusion Matrix
-        conf_matrix = confusion_matrix(y_test, predict)
-        CR = classification_report(y_test, predict, target_names=[str(c) for c in categories], output_dict=True)
+       # Confusion Matrix
+        conf_matrix = confusion_matrix(y_test, predict, labels=categories)
+        CR = classification_report(
+            y_test, predict,
+            labels=categories,
+            target_names=[str(c) for c in categories],
+            output_dict=True,
+            zero_division=0
+        )
+        # Extract high-risk class recall if specified
+        hr_recall = None
+        if self.high_risk_label is not None and str(self.high_risk_label) in CR:
+            hr_recall = CR[str(self.high_risk_label)]['recall'] * 100
+            if self.text:
+                self.text.insert('end', f"{algorithm} High-Risk Recall ({self.high_risk_label}) : {hr_recall:.4f}%\n\n")
 
         if self.text:
             self.text.insert('end', f"{algorithm} Classification Report\n")
-            self.text.insert('end', classification_report(y_test, predict, target_names=[str(c) for c in categories]) + "\n")
+            self.text.insert('end', classification_report(
+                y_test, predict,
+                labels=categories,
+                target_names=[str(c) for c in categories],
+                zero_division=0
+            ) + "\n")
 
         cr_df = pd.DataFrame(CR).transpose()
         cr_df['Algorithm'] = algorithm

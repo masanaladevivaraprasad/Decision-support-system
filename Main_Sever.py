@@ -12,12 +12,14 @@ import matplotlib.pyplot as plt
 import traceback
 from collections import Counter
 
-from sklearn.preprocessing import LabelEncoder
-from sklearn.model_selection import train_test_split
-
+from sklearn.preprocessing import LabelEncoder, FunctionTransformer
+from sklearn.model_selection import train_test_split, StratifiedKFold
+from sklearn.metrics import recall_score, confusion_matrix
 from imblearn.over_sampling import KMeansSMOTE
+from imblearn.pipeline import Pipeline as ImbPipeline
 from sklearn.naive_bayes import ComplementNB, MultinomialNB
 from imodels import TaoTreeClassifier
+from sklearn.tree import DecisionTreeClassifier
 
 
 from metrics_calculator import MetricsCalculator
@@ -164,8 +166,8 @@ def DatasetPreprocessing():
     labels1 = Y1.unique()
     labels2 = Y2.unique()
 
-    metrics_calculator1 = MetricsCalculator(labels1, text_widget=text)
-    metrics_calculator2 = MetricsCalculator(labels2, text_widget=text)
+    metrics_calculator1 = MetricsCalculator(labels1, text_widget=text, high_risk_label='Hypertension Stage 2')
+    metrics_calculator2 = MetricsCalculator(labels2, text_widget=text, high_risk_label='Y')
 
     # Fill missing values
     dataset.fillna(0, inplace=True)
@@ -243,6 +245,7 @@ def Train_test_splitting():
     global X, X_bp, Y1, Y2, label_encoder
     global X_train_Y1, X_test_Y1, y_train_Y1, y_test_Y1
     global X_train_Y2, X_test_Y2, y_train_Y2, y_test_Y2
+    global X_train_Y1_raw, y_train_Y1_raw, X_train_Y2_raw, y_train_Y2_raw
 
     # One split of the original rows, stratified on the BP target
     train_idx, test_idx = train_test_split(
@@ -260,17 +263,56 @@ def Train_test_splitting():
             X_te[col] = safe_transform(le, X_te[col])
             label_encoder.append((col, le))
 
-    # BP model: without the 3 leaky columns (Fix 2). Diabetes model: all features.
+   # Blood pressure target excludes direct BP measurements to prevent target leakage; diabetes target uses all features
     X_train_Y1, X_test_Y1 = X_tr[X_bp.columns], X_te[X_bp.columns]
     y_train_Y1, y_test_Y1 = Y1.loc[train_idx], Y1.loc[test_idx]
     X_train_Y2, X_test_Y2 = X_tr, X_te
     y_train_Y2, y_test_Y2 = Y2.loc[train_idx], Y2.loc[test_idx]
 
+    # Preserve untouched copies of the original training splits so 5-fold CV can apply SMOTE independently inside each fold
+    X_train_Y1_raw, y_train_Y1_raw = X_train_Y1.copy(), y_train_Y1.copy()
+    X_train_Y2_raw, y_train_Y2_raw = X_train_Y2.copy(), y_train_Y2.copy()
+
     text.insert(END, "Train & Test Split Completed (before balancing)\n")
     text.insert(END, f"Training samples: {X_tr.shape[0]}\n")
     text.insert(END, f"Testing samples: {X_te.shape[0]}\n")
 
+def evaluate_cv_and_high_risk(model_name, estimator, X_raw, y_raw, y_test, y_pred, high_risk_label, use_abs=False):
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    fold_accs = []
+    fold_recalls = []
 
+    for tr_idx, val_idx in skf.split(X_raw, y_raw):
+        X_f_tr, y_f_tr = X_raw.iloc[tr_idx], y_raw.iloc[tr_idx]
+        X_f_val, y_f_val = X_raw.iloc[val_idx], y_raw.iloc[val_idx]
+
+        # Apply SMOTE inside the fold only
+        smote = KMeansSMOTE(random_state=42, cluster_balance_threshold=0.05)
+        X_f_tr_res, y_f_tr_res = smote.fit_resample(X_f_tr, y_f_tr)
+
+        if use_abs:
+            X_f_tr_res = np.abs(X_f_tr_res)
+            X_f_val = np.abs(X_f_val)
+
+        clf = estimator()
+        clf.fit(X_f_tr_res, y_f_tr_res)
+        val_pred = clf.predict(X_f_val)
+
+        fold_accs.append((val_pred == y_f_val).mean() * 100)
+        fold_recalls.append(
+            recall_score(y_f_val, val_pred, labels=[high_risk_label], average=None, zero_division=0)[0] * 100
+        )
+
+    # Test-set confusion matrix & high-risk recall
+    all_labels = sorted(y_test.unique())
+    cm = confusion_matrix(y_test, y_pred, labels=all_labels)
+    test_hr_recall = recall_score(y_test, y_pred, labels=[high_risk_label], average=None, zero_division=0)[0] * 100
+
+    text.insert(END, f"--- {model_name} (5-Fold CV & High-Risk Recall) ---\n")
+    text.insert(END, f"5-Fold CV Accuracy: {np.mean(fold_accs):.2f}% ± {np.std(fold_accs):.2f}%\n")
+    text.insert(END, f"5-Fold CV High-Risk Recall ({high_risk_label}): {np.mean(fold_recalls):.2f}% ± {np.std(fold_recalls):.2f}%\n")
+    text.insert(END, f"Test High-Risk Recall ({high_risk_label}): {test_hr_recall:.2f}%\n")
+    text.insert(END, f"Test Confusion Matrix (labels={all_labels}):\n{cm}\n\n")
 
 def existing_ComplementNBC():
     text.delete('1.0', END)
@@ -297,6 +339,11 @@ def existing_ComplementNBC():
     except:
         y_score_h = None
     metrics_calculator1.calculate_metrics('Complement NBC - Hypertension', y_pred_h, y_test_Y1, y_score_h)
+    evaluate_cv_and_high_risk(
+        'Complement NBC - Hypertension', ComplementNB,
+        X_train_Y1_raw, y_train_Y1_raw, y_test_Y1, y_pred_h,
+        high_risk_label='Hypertension Stage 2', use_abs=True
+    )
 
     # ----- Diabetes Level -----
     if os.path.exists('model/ComplementNBC_ds.pkl'):
@@ -312,6 +359,11 @@ def existing_ComplementNBC():
     except:
         y_score_ds = None
     metrics_calculator2.calculate_metrics('Complement NBC - Diabetes Status', y_pred_ds, y_test_Y2, y_score_ds)
+    evaluate_cv_and_high_risk(
+        'Complement NBC - Diabetes Status', ComplementNB,
+        X_train_Y2_raw, y_train_Y2_raw, y_test_Y2, y_pred_ds,
+        high_risk_label='Y', use_abs=True
+    )
 
 
 def existing_MultinomialNBC():
@@ -338,6 +390,11 @@ def existing_MultinomialNBC():
     except:
         y_score_h = None
     metrics_calculator1.calculate_metrics('Multinomial NBC - Hypertension', y_pred_h, y_test_Y1, y_score_h)
+    evaluate_cv_and_high_risk(
+        'Multinomial NBC - Hypertension', MultinomialNB,
+        X_train_Y1_raw, y_train_Y1_raw, y_test_Y1, y_pred_h,
+        high_risk_label='Hypertension Stage 2', use_abs=True
+    )
 
     # ----- Diabetes Level -----
     if os.path.exists('model/MultinomialNBC_ds.pkl'):
@@ -353,6 +410,11 @@ def existing_MultinomialNBC():
     except:
         y_score_ds = None
     metrics_calculator2.calculate_metrics('Multinomial NBC - Diabetes Status', y_pred_ds, y_test_Y2, y_score_ds)
+    evaluate_cv_and_high_risk(
+        'Multinomial NBC - Diabetes Status', MultinomialNB,
+        X_train_Y2_raw, y_train_Y2_raw, y_test_Y2, y_pred_ds,
+        high_risk_label='Y', use_abs=True
+    )
 
 def existing_Perceptron():
     text.delete('1.0', END)
@@ -373,6 +435,12 @@ def existing_Perceptron():
     y_pred_h = perc_h.predict(X_test_Y1)
     y_score_h = perc_h.decision_function(X_test_Y1)
     metrics_calculator1.calculate_metrics('Perceptron - Hypertension', y_pred_h, y_test_Y1, y_score_h)
+    from sklearn.linear_model import Perceptron
+    evaluate_cv_and_high_risk(
+        'Perceptron - Hypertension', Perceptron,
+        X_train_Y1_raw, y_train_Y1_raw, y_test_Y1, y_pred_h,
+        high_risk_label='Hypertension Stage 2', use_abs=False
+    )
 
     # ----- Diabetes Level -----
     if os.path.exists('model/Perceptron_ds.pkl'):
@@ -386,6 +454,11 @@ def existing_Perceptron():
     y_pred_ds = perc_ds.predict(X_test_Y2)
     y_score_ds = perc_ds.decision_function(X_test_Y2)
     metrics_calculator2.calculate_metrics('Perceptron - Diabetes Status', y_pred_ds, y_test_Y2, y_score_ds)
+    evaluate_cv_and_high_risk(
+        'Perceptron - Diabetes Status', Perceptron,
+        X_train_Y2_raw, y_train_Y2_raw, y_test_Y2, y_pred_ds,
+        high_risk_label='Y', use_abs=False
+    )
 
 
 def proposed_TwoTargets():
@@ -409,6 +482,11 @@ def proposed_TwoTargets():
     except:
         y_score_h = None
     metrics_calculator1.calculate_metrics('Tao Tree - Hypertension', y_pred_h, y_test_Y1, y_score_h)
+    evaluate_cv_and_high_risk(
+        'Tao Tree - Hypertension', TaoTreeClassifier,
+        X_train_Y1_raw, y_train_Y1_raw, y_test_Y1, y_pred_h,
+        high_risk_label='Hypertension Stage 2', use_abs=False
+    )
 
     # ---------------- Diabetes Level ----------------
     if os.path.exists('model/TaoTree_ds.pkl'):
@@ -425,6 +503,53 @@ def proposed_TwoTargets():
     except:
         y_score_ds = None
     metrics_calculator2.calculate_metrics('Tao Tree - Diabetes Status', y_pred_ds, y_test_Y2, y_score_ds)
+    evaluate_cv_and_high_risk(
+        'Tao Tree - Diabetes Status', TaoTreeClassifier,
+        X_train_Y2_raw, y_train_Y2_raw, y_test_Y2, y_pred_ds,
+        high_risk_label='Y', use_abs=False
+    )
+
+# Generate and save feature importance rankings and plots for both clinical targets
+    plot_feature_importance(
+        tt_h, X_train_Y1, y_train_Y1, X_train_Y1.columns,
+        title="Feature Importance - Blood Pressure Category",
+        filename="feature_importance_bp.png"
+    )
+    plot_feature_importance(
+        tt_ds, X_train_Y2, y_train_Y2, X_train_Y2.columns,
+        title="Feature Importance - Diabetes Status",
+        filename="feature_importance_diabetes.png"
+    )
+def plot_feature_importance(model, X_train, y_train, feature_names, title, filename):
+    # Use model's built-in feature_importances_ if available; otherwise fit a DecisionTreeClassifier surrogate
+    if hasattr(model, 'feature_importances_') and model.feature_importances_ is not None:
+        importances = np.asarray(model.feature_importances_, dtype=float)
+    else:
+        surrogate = DecisionTreeClassifier(random_state=42)
+        surrogate.fit(X_train, y_train)
+        importances = surrogate.feature_importances_
+
+    feat_df = pd.DataFrame({
+        'Feature': list(feature_names),
+        'Importance': importances
+    }).sort_values(by='Importance', ascending=True)
+
+    # Display ranked importances in the GUI text box
+    text.insert(END, f"--- {title} ---\n")
+    for _, row in feat_df.iloc[::-1].iterrows():
+        text.insert(END, f"{row['Feature']:<30} : {row['Importance']:.4f}\n")
+    text.insert(END, "\n")
+
+    # Plot and save horizontal bar chart
+    os.makedirs('results', exist_ok=True)
+    plt.figure(figsize=(10, 6))
+    plt.barh(feat_df['Feature'], feat_df['Importance'], color='steelblue')
+    plt.xlabel('Feature Importance')
+    plt.ylabel('Features')
+    plt.title(title)
+    plt.tight_layout()
+    plt.savefig(f"results/{filename}")
+    plt.show()    
 
 def Graph_plot_h():
     """Plot and display performance metrics for Blood Pressure Category"""
